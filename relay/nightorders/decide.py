@@ -16,7 +16,7 @@ and the note on the incident says that no model looked at the reason.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .ledger import Ledger
 from .model import Action, Alert, OnCall, Order, Orders, Signature, Targets
@@ -49,6 +49,19 @@ class Wake:
 class Ask:
     eligible: tuple[int, ...]
     checks: dict
+    # Older saved incidents have neither field. They can still be read, but cannot authorize a change.
+    signed_commit: str | None = None
+    answer_timeout_minutes: int | None = None
+
+    def revision_problem(self, night: Night) -> str | None:
+        """An order number is meaningful only in the signed file the request was built from."""
+        if not isinstance(self.signed_commit, str) or not self.signed_commit.strip():
+            return "The saved request has no signed commit. Check the orders by hand."
+        if night.signature is None or night.signature.commit != self.signed_commit:
+            return "The signed commit changed while the request was pending. Check the new orders by hand."
+        if not self.eligible or night.orders is None or any(night.orders.get(i) is None for i in self.eligible):
+            return "The signed commit does not contain the requested orders. Check them by hand."
+        return None
 
 
 @dataclass(frozen=True)
@@ -161,7 +174,37 @@ def triage(alerts: list[Alert], night: Night, metrics: Metrics, now: datetime) -
         reasons = [f"The agent was already asked {night.oncall.model_runs_per_night} times tonight."]
         return Wake(tuple(reasons), default_page(alerts, reasons, night))
 
-    return Ask(eligible=tuple(eligible), checks=checks)
+    assert night.signature is not None  # signature_problems checked the signer and time
+    ask = Ask(eligible=tuple(eligible), checks=checks, signed_commit=night.signature.commit,
+              answer_timeout_minutes=night.oncall.answer_timeout_minutes)
+    if problem := ask.revision_problem(night):
+        return Wake((problem,), default_page(alerts, [problem], night))
+    return ask
+
+
+def pending_wake(ask: Ask, asked_at: datetime | None, alerts: list[Alert], night: Night, now: datetime) -> Wake | None:
+    """Check a pending request before polling, retrying or accepting an answer.
+
+    The reply window begins when the flow is sent. An unsent request or a standing order retry has
+    no model deadline, but must still match the original signed file. Enforce the shorter of the
+    original and current limits, even when the relay missed a tick.
+    """
+    problems = unusable(night)
+    if not problems and night.orders is not None:
+        problems = signature_problems(night.orders, night.signature, night.oncall, now)
+    if not problems and (problem := ask.revision_problem(night)):
+        problems = [problem]
+    if not problems and asked_at is not None:
+        if type(ask.answer_timeout_minutes) is not int:
+            problems = ["The saved request has no reply time limit. Check the incident by hand."]
+        else:
+            minutes = min(ask.answer_timeout_minutes, night.oncall.answer_timeout_minutes)
+            elapsed = now.astimezone(timezone.utc) - asked_at.astimezone(timezone.utc)
+            if elapsed < timedelta(0):
+                problems = ["The request is dated in the future. Check the incident by hand."]
+            elif elapsed >= timedelta(minutes=minutes):
+                problems = [f"The agent did not answer within {minutes} minutes."]
+    return Wake(tuple(problems), default_page(alerts, problems, night)) if problems else None
 
 
 def check_request(note_text: str | None, ask: Ask, asked_at: datetime, alerts: list[Alert], night: Night,
@@ -170,11 +213,9 @@ def check_request(note_text: str | None, ask: Ask, asked_at: datetime, alerts: l
 
     incident is the incident the agent was asked about: only its failed changes stand in the way of a stand-down.
     When it is None, every incident's do."""
-    timeout = timedelta(minutes=night.oncall.answer_timeout_minutes)
+    if wake := pending_wake(ask, asked_at, alerts, night, now):
+        return wake
     if note_text is None:
-        if now - asked_at >= timeout:
-            reasons = [f"The agent did not answer within {night.oncall.answer_timeout_minutes} minutes."]
-            return Wake(tuple(reasons), default_page(alerts, reasons, night))
         return Waiting()
 
     request = parse_request(note_text)
@@ -202,13 +243,9 @@ def check_request(note_text: str | None, ask: Ask, asked_at: datetime, alerts: l
         reasons = [f"The agent asked for order {request.order}, which is not eligible right now."]
         return Wake(tuple(reasons), default_page(alerts, reasons, night))
 
-    # Re-check everything at the moment of acting: time has passed since the ask, and the orders read now may
-    # not be the ones that were signed then (a commit pushed after the approval, say).
+    # The request still matches the signed file. Check the limits and live signals again before acting.
     orders = night.orders
-    problems = unusable(night)
-    if orders is not None and not problems:
-        problems = signature_problems(orders, night.signature, night.oncall, now)
-    problems += floor_reasons(alerts, night, now)
+    problems = floor_reasons(alerts, night, now)
     if problems:
         return Wake(tuple(problems), default_page(alerts, problems, night))
     assert orders is not None
@@ -251,6 +288,8 @@ def standing_order(ask: Ask, night: Night) -> Act:
     triage checked the signature, the expiry, the numbers and the first use a moment ago; the checks
     name them, and say plainly that no model checked the reason.
     """
+    if problem := ask.revision_problem(night):
+        raise ValueError(problem)
     orders, signature = night.orders, night.signature
     assert orders is not None and signature is not None
     order = orders.get(ask.eligible[0])

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Protocol
 
 from .decide import (APPROVAL_WINDOW_MINUTES, Act, Ask, Night, StandDown, Waiting, Wake, approve_suggestion,
-                     check_request, default_page, recheck, standing_order, triage)
+                     check_request, default_page, pending_wake, recheck, standing_order, triage)
 from .ledger import Event
 from .model import Action, Alert, Change, Order, count_key, count_noun, fmt_value
 from .orders import watch_window
@@ -274,6 +274,13 @@ class Watch:
 
     def _answer(self, incident: Incident, metrics: Metrics, now: datetime) -> None:
         if incident.ask is None or incident.acted is not None or incident.paged_at is not None:
+            return
+        # The orders are reloaded every tick. Never retry a different action under the same number,
+        # or wait on the note reader when the reply window has already closed.
+        sent = None if self.standing else incident.asked_at
+        if wake := pending_wake(incident.ask, sent, incident.alerts, self.night, now):
+            incident.ask = None
+            self._wake(incident, wake, now)
             return
         if self.standing:
             self._standing_retry(incident, metrics, now)
